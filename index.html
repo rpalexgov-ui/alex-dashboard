@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>داشبورد الشكاوى — محافظة الإسكندرية</title>
+
+  <!-- خط عربي (Cairo) -->
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;600;700&display=swap" rel="stylesheet">
+
+  <!-- DataTables CSS -->
+  <link rel="stylesheet" href="https://cdn.datatables.net/1.13.6/css/jquery.dataTables.min.css" />
+  <style>
+    body { font-family: 'Cairo', sans-serif; margin:20px; background:#f7f9fc; color:#111; }
+    .container{ max-width:1200px; margin:0 auto; background:#fff; padding:18px; border-radius:10px; box-shadow:0 6px 18px rgba(20,20,40,0.06); }
+    header h1{ margin:0 0 8px 0; font-size:22px; }
+    .controls{ display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
+    .card{ padding:12px; border-radius:8px; background:#fff; border:1px solid #eee; }
+    canvas{ max-width:100%; height:320px; }
+    table.dataTable { width:100% !important; }
+    .small { font-size:13px; color:#666; }
+    @media (max-width:720px){ .controls{ flex-direction:column; align-items:stretch } }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>لوحة مراقبة الشكاوى — محافظة الإسكندرية</h1>
+      <div class="small">مصدر البيانات: Google Sheets (محدث تلقائيًا).</div>
+    </header>
+
+    <section class="controls" style="margin-top:12px;">
+      <div class="card">
+        <label>فلتر المنطقة:</label><br/>
+        <select id="areaFilter">
+          <option value="">كل المناطق</option>
+        </select>
+      </div>
+
+      <div class="card">
+        <label>فلتر نوع الشكوى:</label><br/>
+        <select id="typeFilter">
+          <option value="">كل الأنواع</option>
+        </select>
+      </div>
+
+      <div class="card">
+        <button id="refreshBtn">تحديث البيانات</button>
+      </div>
+    </section>
+
+    <section style="margin-top:16px;">
+      <div class="card" style="margin-bottom:12px;">
+        <canvas id="barChart"></canvas>
+      </div>
+
+      <div class="card">
+        <table id="dataTable" class="display" style="width:100%">
+          <thead id="tableHead"></thead>
+          <tbody id="tableBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <!-- Libraries -->
+  <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+  <script src="https://cdn.datatables.net/1.13.6/js/jquery.dataTables.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+
+  <script>
+  (function(){
+    // ====== تعديل هنا فقط: ضع ID الشيت الخاص بك ======
+    const SHEET_ID = '1eCkEUfWCvgkxTnOcp1qkaT442WlbIy204nw5DqbiSWQ';
+    // اختياري: لو عندك اسم تاب محدد ضعه هنا وإلا يقرأ الافتراضي
+    const SHEET_NAME = ''; // اتركها فارغة ليفتح التاب الافتراضي
+
+    // جلب بيانات بصيغة JSON من Google Sheets (GViz)
+    function getGvizUrl(sheetId, sheetName){
+      const base = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json`;
+      return sheetName ? base + '&sheet=' + encodeURIComponent(sheetName) : base;
+    }
+
+    // Parse response from gviz (it يبدأ ويبيع JSON داخل نص)
+    function parseGvizJson(text){
+      // يزيل السطر الاولى callback ويفسر JSON
+      const json = text.match(/google\.visualization\.Query\.setResponse\(([\s\S\w]+)\);?/) || text.match(/^\s*?\(?(.*)\)?\s*$/);
+      const body = json ? json[1] || json[1] : text;
+      try {
+        return JSON.parse(body);
+      } catch (e) {
+        // fallback: حاول إزالة التعليقات
+        const cleaned = body.replace(/^[\s\S]*?(\{)/, '{').replace(/\};?$/, '}');
+        return JSON.parse(cleaned);
+      }
+    }
+
+    // تحويل جدول GViz إلى مصفوفة من الصفوف (كل صف ككائن header:value)
+    function tableToObjects(table) {
+      const cols = table.cols.map(c => (c.label || c.id || '').trim());
+      const rows = table.rows.map(r => {
+        const obj = {};
+        for (let i=0;i<cols.length;i++){
+          const cell = (r.c && r.c[i]) ? (r.c[i].v !== undefined ? r.c[i].v : '') : '';
+          obj[cols[i] || ('col'+i)] = cell;
+        }
+        return obj;
+      });
+      return { cols, rows };
+    }
+
+    // تهيئة الرسم البياني و DataTable
+    let dtInstance = null;
+    let barChart = null;
+
+    async function loadAndRender() {
+      document.getElementById('refreshBtn').disabled = true;
+      try {
+        const url = getGvizUrl(SHEET_ID, SHEET_NAME);
+        const res = await fetch(url);
+        const text = await res.text();
+        const parsed = parseGvizJson(text);
+        const { cols, rows } = tableToObjects(parsed.table);
+
+        // بناء رأس الجدول HTML
+        const thead = document.getElementById('tableHead');
+        thead.innerHTML = '<tr>' + cols.map(h => `<th>${h}</th>`).join('') + '</tr>';
+
+        // body
+        const tbody = document.getElementById('tableBody');
+        tbody.innerHTML = rows.map(r => {
+          return '<tr>' + cols.map(c => `<td>${escapeHtml(displayValue(r[c]))}</td>`).join('') + '</tr>';
+        }).join('');
+
+        // init DataTable (destroy if موجود)
+        if (dtInstance) { dtInstance.destroy(); $('#dataTable').empty(); $('#dataTable').append(thead); $('#dataTable').append(tbody); }
+        dtInstance = $('#dataTable').DataTable({
+          pageLength: 10,
+          order: [[0, 'desc']],
+          language: {
+            url: "https://cdn.datatables.net/plug-ins/1.13.6/i18n/ar.json"
+          }
+        });
+
+        // بناء محاور الفلاتر (مثال: "منطقة الشكوى" و "نوع الشكوى")
+        // ابحث عن أفضل تطابق للأسماء العربية في رؤوس الأعمدة
+        const areaKey = findKey(cols, ['منطقة الشكوى','المنطقة','الحي','مكان الإقامة']);
+        const typeKey = findKey(cols, ['نوع الشكوى','نوع المساهمة','نوع البلاغ','النوع']);
+
+        // ملء قائمة المناطق والأنواع
+        populateFilterOptions(rows, areaKey, 'areaFilter');
+        populateFilterOptions(rows, typeKey, 'typeFilter');
+
+        // رسم مخطط: عدد الشكاوى لكل منطقة
+        const counts = aggregateCounts(rows, areaKey);
+        renderBarChart(counts);
+
+        // إضافة مستمع فلترة
+        document.getElementById('areaFilter').onchange = applyFilters;
+        document.getElementById('typeFilter').onchange = applyFilters;
+
+      } catch (err){
+        console.error(err);
+        alert('حدث خطأ أثناء جلب الشيت. تأكد أن الملف مُشترك كـ "Anyone with the link can view".');
+      } finally {
+        document.getElementById('refreshBtn').disabled = false;
+      }
+    }
+
+    // مساعدة: ايجاد مفتاح مناسب من رؤوس الأعمدة
+    function findKey(cols, candidates){
+      for (const c of cols){
+        const normal = c.replace(/\s+/g,'').toLowerCase();
+        for (const cand of candidates){
+          if (normal.includes(cand.replace(/\s+/g,'').toLowerCase())) return c;
+        }
+      }
+      return cols[0]; // fallback
+    }
+
+    function populateFilterOptions(rows, key, elementId){
+      const el = document.getElementById(elementId);
+      if (!el || !key) return;
+      const set = new Set(rows.map(r => (r[key] || '').toString().trim()).filter(x=>x));
+      // احتفظ بترتيب مع العد
+      const arr = Array.from(set).sort();
+      el.innerHTML = '<option value="">كل المناطق</option>' + arr.map(a => `<option value="${escapeHtml(a)}">${escapeHtml(a)}</option>`).join('');
+    }
+
+    // تجميع عداد كل قيمة في مفتاح معين
+    function aggregateCounts(rows, key){
+      const m = {};
+      if (!key) return m;
+      rows.forEach(r => {
+        const k = (r[key] || 'غير محدد').toString().trim() || 'غير محدد';
+        m[k] = (m[k]||0) + 1;
+      });
+      // ترتيب حسب العدد نزولاً
+      const arr = Object.keys(m).map(k => ({k, v: m[k]})).sort((a,b)=>b.v - a.v);
+      return arr;
+    }
+
+    function renderBarChart(countsArr){
+      const ctx = document.getElementById('barChart').getContext('2d');
+      const labels = countsArr.slice(0,10).map(x=>x.k);
+      const data = countsArr.slice(0,10).map(x=>x.v);
+
+      if (barChart) barChart.destroy();
+      barChart = new Chart(ctx, {
+        type: 'bar',
+        data: {
+          labels,
+          datasets: [{
+            label: 'عدد الشكاوى',
+            data,
+            borderRadius: 6,
+            barThickness: 28
+          }]
+        },
+        options: {
+          indexAxis: 'y',
+          plugins: { legend: { display:false } },
+          scales: {
+            x: { beginAtZero:true }
+          },
+          locale: 'ar'
+        }
+      });
+    }
+
+    // تطبيق الفلاتر على DataTable
+    function applyFilters(){
+      const area = document.getElementById('areaFilter').value;
+      const type = document.getElementById('typeFilter').value;
+
+      // إعادة البناء البسيط: فقط أعد تحميل وفلتر الصفوف يدوياً
+      $('#dataTable').DataTable().search('').columns().search('').draw();
+
+      if (area) {
+        $('#dataTable').DataTable().columns().every(function(index){
+          const header = $(this.header()).text().trim();
+          if (header && header.includes('منطقة') || header.includes('المنطقة') || header.includes('حي')) {
+            this.search(area).draw();
+          }
+        });
+      }
+
+      if (type) {
+        $('#dataTable').DataTable().columns().every(function(index){
+          const header = $(this.header()).text().trim();
+          if (header && (header.includes('نوع') || header.includes('النوع'))) {
+            this.search(type).draw();
+          }
+        });
+      }
+    }
+
+    // Helpers
+    function escapeHtml(s){ if (s===null || s===undefined) return ''; return String(s).replace(/[&<>"'`=\/]/g, function (c) { return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','/':'&#x2F;','`':'&#x60;','=':'&#x3D;'}[c]; }); }
+    function displayValue(v){ if (v===null) return ''; if (typeof v === 'object' && v['f'] !== undefined) return v.f; return v; }
+
+    // زر التحديث
+    document.getElementById('refreshBtn').addEventListener('click', loadAndRender);
+
+    // تهيئة أولية
+    loadAndRender();
+
+  })();
+  </script>
+</body>
+</html>
